@@ -1,0 +1,990 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Canopy Snap – Free Browser Rhythm Game</title>
+<meta name="description" content="Canopy Snap – a bioluminescent free-fall rhythm game. Snap onto glowing branches, build chains, survive the VOID. Free to play in your browser.">
+<meta name="keywords" content="hyper casual game, browser game, html5 game, skill game, reflex game, canopy snap">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0a1a1a">
+<meta property="og:title" content="Canopy Snap – Free Browser Rhythm Game">
+<meta property="og:description" content="Canopy Snap – a bioluminescent free-fall rhythm game. Snap onto glowing branches, build chains, survive the VOID. Free to play in your browser.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/canopy-drift/">
+<meta property="og:image" content="https://balinti.github.io/canopy-drift/preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Canopy Snap – Free Browser Rhythm Game">
+<meta name="twitter:description" content="Snap onto glowing branches, build chains, survive the VOID!">
+<meta name="twitter:image" content="https://balinti.github.io/canopy-drift/preview.png">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;}
+  body{background:#000;display:flex;justify-content:center;align-items:center;height:100dvh;overflow:hidden;font-family:'Segoe UI',system-ui,sans-serif;}
+  #wrap{position:relative;width:100%;max-width:420px;height:100dvh;max-height:750px;}
+  canvas{display:block;width:100%;height:100%;touch-action:none;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+(()=>{
+'use strict';
+
+// ── Canvas setup ──────────────────────────────────────────────────────────────
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, DPR;
+
+function resize(){
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Persistent state ──────────────────────────────────────────────────────────
+let best = parseInt(localStorage.getItem('canopyBest')||'0');
+
+// ── URL param ─────────────────────────────────────────────────────────────────
+const urlParams = new URLSearchParams(location.search);
+const challengeTarget = parseInt(urlParams.get('target')||'0');
+
+// ── Game state ────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start','playing','gameover'
+let score = 0;
+let cracks = 0;
+let chain = 0;
+let bestChain = 0;
+let phaseIdx = 0;
+let lastPhaseIdx = -1;
+let phaseCard = null; // {name, color, t}
+let shakeAmt = 0;
+let hitStop = 0;
+let bgHue = 185;
+let globalTime = 0;
+let speedBurstTimer = 0;
+let speedBurst = false;
+let challengeBeaten = false;
+let firstStormDeath = false;
+let reachedStorm = false;
+let prevBest = best;
+
+// Score display
+let displayScore = 0;
+let scoreCountUp = 0;
+
+// Near-best proximity
+let nearBestShown = false;
+
+// Particles
+let particles = [];
+
+// Pod trail
+let trail = [];
+
+// Phase transition animation
+let flashAlpha = 0;
+let flashColor = '';
+
+// Game over countdown for count-up
+let goCountUp = 0;
+let goCountUpTarget = 0;
+
+// ── Phase definitions ─────────────────────────────────────────────────────────
+const PHASES = [
+  {name:'GROVE',  color:'#00ffcc', minScore:0,  rotSpeed:45, branches:2, catchDeg:40, reverse:false, phantom:false, voidMode:false},
+  {name:'CANOPY', color:'#88ff44', minScore:19, rotSpeed:58, branches:3, catchDeg:38, reverse:false, phantom:false, voidMode:false},
+  {name:'CROWN',  color:'#ffdd00', minScore:35, rotSpeed:72, branches:3, catchDeg:25, reverse:true,  phantom:false, voidMode:false},
+  {name:'STORM',  color:'#ff4444', minScore:56, rotSpeed:90, branches:3, catchDeg:22, reverse:true,  phantom:true,  voidMode:false},
+  {name:'VOID',   color:'#cc44ff', minScore:81, rotSpeed:110,branches:4, catchDeg:15, reverse:true,  phantom:true,  voidMode:true},
+];
+
+function getPhase(){
+  let p=0;
+  for(let i=0;i<PHASES.length;i++) if(score>=PHASES[i].minScore) p=i;
+  return p;
+}
+
+// ── Branch ────────────────────────────────────────────────────────────────────
+class Branch {
+  constructor(wallSide, angleInit, phantom){
+    this.wall = wallSide; // 'left' or 'right'
+    this.angle = angleInit; // radians, 0 = pointing right
+    this.length = H * 0.22;
+    this.rotDir = 1;
+    this.phantom = phantom||false;
+    this.shattered = false;
+    this.shatterParticles = [];
+    this.ghost = []; // trail of past angles
+  }
+  get anchorX(){ return this.wall==='left' ? W*0.08 : W*0.92; }
+  get anchorY(){ return H * 0.5; }
+  get tipX(){ return this.anchorX + Math.cos(this.angle)*this.length; }
+  get tipY(){ return this.anchorY + Math.sin(this.angle)*this.length; }
+}
+
+let branches = [];
+let pod = {x:0,y:0,vy:0,vx:0, radius:8, swinging:false, branch:null, swingAngle:0, swingLength:0};
+
+function initBranches(){
+  const ph = PHASES[phaseIdx];
+  branches = [];
+  // Left wall branch
+  branches.push(new Branch('left', -Math.PI/4, false));
+  // Right wall branch
+  branches.push(new Branch('right', Math.PI+Math.PI/4, false));
+  if(ph.branches >= 3){
+    // Extra branch on right wall
+    const isPhantom = ph.phantom && Math.random()<0.4;
+    branches.push(new Branch('right', Math.PI*0.6, isPhantom));
+  }
+  if(ph.branches >= 4){
+    const isPhantom = ph.phantom && Math.random()<0.5;
+    branches.push(new Branch('left', -Math.PI*0.6, isPhantom));
+  }
+}
+
+function resetGame(){
+  score = 0; cracks = 0; chain = 0; bestChain = 0;
+  phaseIdx = 0; lastPhaseIdx = -1;
+  bgHue = 185; globalTime = 0;
+  speedBurstTimer = 0; speedBurst = false;
+  challengeBeaten = false; firstStormDeath = false; reachedStorm = false;
+  nearBestShown = false; flashAlpha = 0; shakeAmt = 0; hitStop = 0;
+  particles = []; trail = [];
+  phaseCard = null;
+  initBranches();
+  pod.x = W/2; pod.y = H*0.15;
+  pod.vy = 0; pod.vx = 0;
+  pod.swinging = false; pod.branch = null;
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+function onTap(){
+  if(state==='start'){ state='playing'; resetGame(); return; }
+  if(state==='gameover'){ state='playing'; resetGame(); return; }
+  if(state==='playing'){
+    if(pod.swinging) return; // auto-release, no manual input during swing
+    trySnap();
+  }
+}
+canvas.addEventListener('pointerdown', e=>{ e.preventDefault(); onTap(); });
+document.addEventListener('keydown', e=>{
+  if(e.code==='Space'||e.code==='Enter') onTap();
+});
+
+// ── Snap logic ────────────────────────────────────────────────────────────────
+function trySnap(){
+  const ph = PHASES[phaseIdx];
+  const catchRad = (ph.catchDeg * Math.PI/180);
+  let best_dist = Infinity, best_b = null;
+  for(const b of branches){
+    if(b.shattered) continue;
+    const dx = b.tipX - pod.x;
+    const dy = b.tipY - pod.y;
+    const dist = Math.sqrt(dx*dx+dy*dy);
+    // angle from branch anchor to pod
+    const aToPod = Math.atan2(pod.y - b.anchorY, pod.x - b.anchorX);
+    let diff = aToPod - b.angle;
+    while(diff>Math.PI) diff-=Math.PI*2;
+    while(diff<-Math.PI) diff+=Math.PI*2;
+    if(Math.abs(diff) < catchRad && dist < b.length * 1.3){
+      if(dist < best_dist){ best_dist=dist; best_b=b; }
+    }
+  }
+  if(!best_b) return; // miss = no snap, pod keeps falling
+
+  if(best_b.phantom){
+    phantomShatter(best_b);
+    return;
+  }
+  doSnap(best_b);
+}
+
+function doSnap(b){
+  const aToPod = Math.atan2(pod.y - b.anchorY, pod.x - b.anchorX);
+  let diff = aToPod - b.angle;
+  while(diff>Math.PI) diff-=Math.PI*2;
+  while(diff<-Math.PI) diff+=Math.PI*2;
+  const ph = PHASES[phaseIdx];
+  const catchRad = ph.catchDeg * Math.PI/180;
+  const isPerfect = Math.abs(diff) < (catchRad * 0.2);
+
+  pod.swinging = true;
+  pod.branch = b;
+  pod.swingAngle = aToPod;
+  pod.swingLength = Math.sqrt((pod.x-b.anchorX)**2+(pod.y-b.anchorY)**2);
+  pod.vx = 0; pod.vy = 0;
+
+  chain++;
+  if(chain>bestChain) bestChain=chain;
+  score++;
+  updateBgHue();
+
+  // Particles
+  spawnSnapParticles(pod.x, pod.y, isPerfect);
+
+  if(isPerfect){
+    spawnText('+PERFECT', pod.x, pod.y-30, '#fffaaa', 32);
+    score++; // extra point for perfect
+  }
+
+  shakeAmt = isPerfect ? 4 : 2;
+
+  // Chain >= 5 full canvas pulse
+  if(chain>=5){
+    flashAlpha = 0.35;
+    flashColor = `hsl(${bgHue},100%,55%)`;
+  }
+}
+
+function phantomShatter(b){
+  b.shattered = true;
+  // Spawn red shatter particles
+  for(let i=0;i<40;i++){
+    const ang = Math.random()*Math.PI*2;
+    const spd = 1.5+Math.random()*4;
+    particles.push({
+      x:b.tipX, y:b.tipY,
+      vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd,
+      life:1, decay:0.025+Math.random()*0.02,
+      size:3+Math.random()*5,
+      hue:0, sat:100, lit:55, alpha:1,
+      type:'frag'
+    });
+  }
+  flashAlpha = 0.5; flashColor = '#ff0022';
+  hitStop = 12; // 200ms at 60fps
+  shakeAmt = 8;
+  chain = 0; // break chain on phantom
+  // Also give a crack
+  cracks++;
+  if(cracks>=3) endGame();
+}
+
+function updateBgHue(){
+  const tiers = [185, 120, 50, 300];
+  const tier = Math.min(chain-1, tiers.length-1);
+  if(chain>=1) bgHue = tiers[Math.max(0,tier)];
+}
+
+// ── Pod physics ───────────────────────────────────────────────────────────────
+const GRAVITY = 0.35;
+const SWING_SPEED_MULT = 1.8; // angular velocity boost
+
+function updatePod(dt){
+  if(pod.swinging){
+    const b = pod.branch;
+    // Swing toward apex (highest point = directly above anchor)
+    // Angular velocity based on pendulum physics
+    const gravity_ang = GRAVITY * dt * 60;
+    const angToUp = Math.atan2(-1, 0); // -PI/2 (directly up)
+    // Determine swing direction: move toward apex from current angle
+    let diff = angToUp - pod.swingAngle;
+    while(diff>Math.PI) diff-=Math.PI*2;
+    while(diff<-Math.PI) diff+=Math.PI*2;
+    const omegaNatural = -Math.sin(pod.swingAngle) * gravity_ang / pod.swingLength * 60;
+    pod.swingAngle += omegaNatural * SWING_SPEED_MULT * dt;
+
+    pod.x = b.anchorX + Math.cos(pod.swingAngle)*pod.swingLength;
+    pod.y = b.anchorY + Math.sin(pod.swingAngle)*pod.swingLength;
+
+    // Add to trail
+    trail.push({x:pod.x, y:pod.y, t:1});
+    if(trail.length>12) trail.shift();
+
+    // Auto-release at apex: when pod is near directly above the anchor
+    const atApex = pod.swingAngle < -Math.PI*0.7 && pod.swingAngle > -Math.PI*1.3;
+    if(atApex){
+      // Release with velocity
+      pod.vx = -Math.sin(pod.swingAngle) * pod.swingLength * 0.04 * b.rotDir;
+      pod.vy = -Math.abs(Math.cos(pod.swingAngle)) * pod.swingLength * 0.02;
+      pod.swinging = false;
+      pod.branch = null;
+    }
+    return;
+  }
+
+  // Free fall
+  pod.vy += GRAVITY;
+  pod.x += pod.vx * dt * 60;
+  pod.y += pod.vy * dt * 60;
+  pod.vx *= 0.99;
+
+  // Add to trail
+  trail.push({x:pod.x, y:pod.y, t:1});
+  if(trail.length>12) trail.shift();
+
+  // Hit floor
+  if(pod.y > H - 20){
+    pod.y = H - 20;
+    pod.vy = 0; pod.vx = 0;
+    cracks++;
+    shakeAmt = 6;
+    chain = 0;
+    spawnCrackParticles();
+    if(cracks>=3) endGame();
+  }
+
+  // Keep in bounds horizontally
+  if(pod.x < pod.radius) pod.x = pod.radius;
+  if(pod.x > W - pod.radius) pod.x = W - pod.radius;
+}
+
+// ── Branch rotation ───────────────────────────────────────────────────────────
+function updateBranches(dt){
+  const ph = PHASES[phaseIdx];
+  let spd = ph.rotSpeed * Math.PI/180 * dt;
+  if(speedBurst) spd *= 1.7;
+
+  for(let i=0;i<branches.length;i++){
+    const b = branches[i];
+    if(b.shattered) continue;
+
+    // Save ghost
+    b.ghost.push(b.angle);
+    if(b.ghost.length>8) b.ghost.shift();
+
+    // Direction reversal in CROWN+
+    if(ph.reverse && Math.random()<0.0015){
+      b.rotDir *= -1;
+    }
+
+    b.angle += spd * b.rotDir * (b.wall==='right' ? -1 : 1);
+
+    // Respawn phantom branches periodically
+    if(ph.phantom && b.phantom && b.shattered){
+      // handled below
+    }
+  }
+
+  // Respawn shattered phantoms
+  if(ph.phantom){
+    branches = branches.filter(b=>!b.shattered);
+    while(branches.length < ph.branches){
+      const wall = Math.random()<0.5?'left':'right';
+      const isPhantom = Math.random() < (phaseIdx===4 ? 0.65 : 0.4);
+      const nb = new Branch(wall, Math.random()*Math.PI*2, isPhantom);
+      branches.push(nb);
+    }
+  }
+}
+
+// ── Difficulty update ─────────────────────────────────────────────────────────
+function updateDifficulty(){
+  const newPhase = getPhase();
+  if(newPhase !== phaseIdx){
+    phaseIdx = newPhase;
+    initBranches();
+    phaseCard = {name:PHASES[phaseIdx].name, color:PHASES[phaseIdx].color, t:1};
+    if(phaseIdx===3) reachedStorm=true;
+  }
+  if(score>best && !nearBestShown){
+    // handled in draw
+  }
+}
+
+// ── Speed burst (VOID) ────────────────────────────────────────────────────────
+function updateSpeedBurst(dt){
+  if(!PHASES[phaseIdx].voidMode){ speedBurst=false; return; }
+  speedBurstTimer += dt;
+  if(speedBurstTimer>8){
+    speedBurstTimer=0;
+    speedBurst=true;
+    setTimeout(()=>speedBurst=false, 1500);
+  }
+}
+
+// ── Particles ─────────────────────────────────────────────────────────────────
+function spawnSnapParticles(x,y,perfect){
+  const count = perfect ? 150 : 120;
+  for(let i=0;i<count;i++){
+    const ang = (i/count)*Math.PI*2;
+    const spd = 1.5+Math.random()*3.5;
+    const h = perfect ? (Math.random()<0.5?300:45) : (Math.random()<0.5?bgHue:bgHue+40);
+    particles.push({
+      x, y,
+      vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd - 1,
+      life:1, decay:0.02+Math.random()*0.015,
+      size:2+Math.random()*4,
+      hue:h, sat:100, lit:65, alpha:1,
+      type:'pollen'
+    });
+  }
+}
+
+function spawnCrackParticles(){
+  for(let i=0;i<60;i++){
+    const ang = Math.random()*Math.PI*2;
+    const spd = 1+Math.random()*3;
+    particles.push({
+      x:pod.x, y:pod.y,
+      vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd-1,
+      life:1, decay:0.03+Math.random()*0.02,
+      size:2+Math.random()*4,
+      hue:30, sat:100, lit:60, alpha:1,
+      type:'crack'
+    });
+  }
+}
+
+// Floating text particles
+let floatTexts = [];
+function spawnText(text, x, y, color, size){
+  floatTexts.push({text,x,y,vy:-1.5,life:1,decay:0.025,color,size:size||24});
+}
+
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.x+=p.vx*(dt*60);
+    p.y+=p.vy*(dt*60);
+    p.vy+=0.05*(dt*60);
+    p.life-=p.decay*(dt*60);
+    p.alpha=p.life;
+    if(p.life<=0) particles.splice(i,1);
+  }
+  for(let i=floatTexts.length-1;i>=0;i--){
+    const t=floatTexts[i];
+    t.y+=t.vy*(dt*60);
+    t.life-=t.decay*(dt*60);
+    if(t.life<=0) floatTexts.splice(i,1);
+  }
+  for(let i=trail.length-1;i>=0;i--){
+    trail[i].t-=0.12*(dt*60);
+    if(trail[i].t<=0) trail.splice(i,1);
+  }
+}
+
+// ── Game over ─────────────────────────────────────────────────────────────────
+function endGame(){
+  if(phaseIdx===3 && !reachedStorm) firstStormDeath=true;
+  if(score > best){ best=score; localStorage.setItem('canopyBest',best); }
+  if(challengeTarget>0 && score>challengeTarget) challengeBeaten=true;
+  state='gameover';
+  goCountUp=0; goCountUpTarget=score;
+  displayScore=0;
+}
+
+// ── Draw helpers ──────────────────────────────────────────────────────────────
+function drawRoundRect(x,y,w,h,r,fill,stroke){
+  ctx.beginPath();
+  ctx.roundRect(x,y,w,h,[r]);
+  if(fill){ctx.fillStyle=fill;ctx.fill();}
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=2;ctx.stroke();}
+}
+
+// ── Draw background ───────────────────────────────────────────────────────────
+function drawBackground(){
+  const grad = ctx.createLinearGradient(0,0,0,H);
+  grad.addColorStop(0,'#010a0a');
+  grad.addColorStop(0.5,`hsl(${bgHue},35%,6%)`);
+  grad.addColorStop(1,'#010505');
+  ctx.fillStyle=grad;
+  ctx.fillRect(0,0,W,H);
+
+  // Subtle grid lines
+  ctx.strokeStyle=`hsla(${bgHue},50%,30%,0.07)`;
+  ctx.lineWidth=1;
+  for(let y=0;y<H;y+=40){
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  }
+}
+
+// ── Draw branches ─────────────────────────────────────────────────────────────
+function drawBranches(){
+  for(const b of branches){
+    if(b.shattered) continue;
+    const ax=b.anchorX, ay=b.anchorY;
+
+    // Ghost trail
+    for(let g=0;g<b.ghost.length;g++){
+      const a=(g+1)/b.ghost.length*0.25;
+      const gAngle=b.ghost[g];
+      const tx=ax+Math.cos(gAngle)*b.length;
+      const ty=ay+Math.sin(gAngle)*b.length;
+      ctx.beginPath();
+      ctx.moveTo(ax,ay); ctx.lineTo(tx,ty);
+      ctx.strokeStyle=b.phantom?`rgba(255,40,40,${a})`:`hsla(${bgHue+30},100%,70%,${a})`;
+      ctx.lineWidth=3;
+      ctx.stroke();
+    }
+
+    // Check if pod in catch window for glow
+    let inCatch=false, catchProgress=0;
+    if(!pod.swinging && state==='playing'){
+      const ph=PHASES[phaseIdx];
+      const catchRad=ph.catchDeg*Math.PI/180;
+      const aToPod=Math.atan2(pod.y-ay,pod.x-ax);
+      let diff=aToPod-b.angle;
+      while(diff>Math.PI) diff-=Math.PI*2;
+      while(diff<-Math.PI) diff+=Math.PI*2;
+      if(Math.abs(diff)<catchRad){
+        inCatch=true;
+        catchProgress=1-Math.abs(diff)/catchRad;
+      }
+    }
+
+    const tipX=b.tipX, tipY=b.tipY;
+    const lineColor = b.phantom ? '#ff3333' : (inCatch ? '#ffffff' : `hsl(${bgHue},100%,70%)`);
+    const glowColor = b.phantom ? 'rgba(255,50,50,' : `hsla(${bgHue},100%,70%,`;
+
+    // Glow layers
+    const glowLayers = inCatch ? 4 : 2;
+    for(let g=glowLayers;g>=1;g--){
+      ctx.beginPath();
+      ctx.moveTo(ax,ay); ctx.lineTo(tipX,tipY);
+      ctx.strokeStyle=`${glowColor}${(inCatch ? 0.08+catchProgress*0.12 : 0.08)/g})`;
+      ctx.lineWidth=(g*5)+(inCatch?catchProgress*6:0);
+      ctx.lineCap='round';
+      ctx.stroke();
+    }
+
+    // Core line
+    ctx.beginPath();
+    ctx.moveTo(ax,ay); ctx.lineTo(tipX,tipY);
+    ctx.strokeStyle=lineColor;
+    ctx.lineWidth=2+(inCatch?catchProgress*2:0);
+    ctx.lineCap='round';
+    ctx.stroke();
+
+    // Tip circle
+    ctx.beginPath();
+    ctx.arc(tipX,tipY,5+(inCatch?catchProgress*4:0),0,Math.PI*2);
+    ctx.fillStyle=b.phantom?'#ff4444':lineColor;
+    ctx.fill();
+
+    // Catch window arc indicator
+    if(inCatch && !b.phantom){
+      const ph=PHASES[phaseIdx];
+      const catchRad=ph.catchDeg*Math.PI/180;
+      const pulse=0.5+0.5*Math.sin(globalTime*10+catchProgress*5);
+      ctx.beginPath();
+      ctx.arc(ax,ay,b.length, b.angle-catchRad, b.angle+catchRad);
+      ctx.strokeStyle=`hsla(${bgHue+60},100%,85%,${0.2+pulse*0.35})`;
+      ctx.lineWidth=4;
+      ctx.stroke();
+    }
+
+    // Anchor dot
+    ctx.beginPath();
+    ctx.arc(ax,ay,5,0,Math.PI*2);
+    ctx.fillStyle=b.phantom?'#cc2222':`hsl(${bgHue},100%,60%)`;
+    ctx.fill();
+  }
+}
+
+// ── Draw pod ──────────────────────────────────────────────────────────────────
+function drawPod(){
+  // Trail
+  if(trail.length>1){
+    for(let i=1;i<trail.length;i++){
+      const a=trail[i].t*0.6;
+      ctx.beginPath();
+      ctx.moveTo(trail[i-1].x,trail[i-1].y);
+      ctx.lineTo(trail[i].x,trail[i].y);
+      ctx.strokeStyle=`hsla(${bgHue},100%,70%,${a})`;
+      ctx.lineWidth=2+(trail[i].t*4);
+      ctx.lineCap='round';
+      ctx.stroke();
+    }
+  }
+
+  const glow = ctx.createRadialGradient(pod.x,pod.y,0,pod.x,pod.y,pod.radius*4);
+  glow.addColorStop(0,`hsla(${bgHue+40},100%,90%,0.6)`);
+  glow.addColorStop(0.4,`hsla(${bgHue},100%,70%,0.3)`);
+  glow.addColorStop(1,'transparent');
+  ctx.beginPath();
+  ctx.arc(pod.x,pod.y,pod.radius*4,0,Math.PI*2);
+  ctx.fillStyle=glow;
+  ctx.fill();
+
+  // Pod core
+  ctx.beginPath();
+  ctx.arc(pod.x,pod.y,pod.radius,0,Math.PI*2);
+  ctx.fillStyle=`hsl(${bgHue+30},100%,80%)`;
+  ctx.fill();
+  ctx.strokeStyle='#ffffff';
+  ctx.lineWidth=1.5;
+  ctx.stroke();
+}
+
+// ── Draw HUD ──────────────────────────────────────────────────────────────────
+function drawHUD(){
+  // Score
+  ctx.textAlign='center';
+  ctx.font='bold 28px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='rgba(255,255,255,0.9)';
+  ctx.fillText(score, W/2, 42);
+
+  // Phase name
+  const ph=PHASES[phaseIdx];
+  ctx.font='11px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle=ph.color;
+  ctx.fillText(ph.name, W/2, 60);
+
+  // Chain
+  if(chain>1){
+    ctx.font=`bold ${14+Math.min(chain,8)*2}px "Segoe UI",system-ui,sans-serif`;
+    const chainColors=['','','#88ff44','#ffdd00','#ff8800','#ff44ff','#cc44ff'];
+    ctx.fillStyle=chainColors[Math.min(chain,chainColors.length-1)]||'#ffffff';
+    ctx.fillText(`×${chain}`, W-30, 42);
+  }
+
+  // Cracks
+  ctx.textAlign='left';
+  for(let i=0;i<3;i++){
+    ctx.font='18px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle = i<cracks ? '#ff4444' : 'rgba(255,255,255,0.2)';
+    ctx.fillText('●', 14+i*20, 42);
+  }
+
+  // Near best
+  if(score>0 && score<best && best-score<=5){
+    ctx.textAlign='center';
+    ctx.font='13px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle='#ffdd00';
+    ctx.fillText(`+${best-score} to beat your best`, W/2, H-30);
+  }
+
+  // Challenge target
+  if(challengeTarget>0){
+    ctx.textAlign='right';
+    ctx.font='13px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle='rgba(255,220,100,0.7)';
+    ctx.fillText(`Beat ${challengeTarget}`, W-14, 60);
+  }
+
+  // Speed burst indicator
+  if(speedBurst){
+    ctx.textAlign='center';
+    ctx.font='bold 16px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle=`hsla(${bgHue},100%,80%,${0.5+0.5*Math.sin(globalTime*20)})`;
+    ctx.fillText('SPEED BURST!', W/2, H*0.12);
+  }
+}
+
+// ── Draw particles ────────────────────────────────────────────────────────────
+function drawParticles(){
+  for(const p of particles){
+    ctx.globalAlpha=p.alpha;
+    if(p.type==='frag'){
+      ctx.fillStyle=`hsl(${p.hue},${p.sat}%,${p.lit}%)`;
+      ctx.fillRect(p.x-p.size/2,p.y-p.size/2,p.size,p.size);
+    } else {
+      ctx.beginPath();
+      ctx.arc(p.x,p.y,p.size/2,0,Math.PI*2);
+      ctx.fillStyle=`hsl(${p.hue},${p.sat}%,${p.lit}%)`;
+      ctx.fill();
+    }
+  }
+  ctx.globalAlpha=1;
+
+  for(const t of floatTexts){
+    ctx.globalAlpha=t.life;
+    ctx.font=`bold ${t.size}px "Segoe UI",system-ui,sans-serif`;
+    ctx.textAlign='center';
+    ctx.fillStyle=t.color;
+    ctx.fillText(t.text,t.x,t.y);
+  }
+  ctx.globalAlpha=1;
+}
+
+// ── Draw phase card ───────────────────────────────────────────────────────────
+function drawPhaseCard(){
+  if(!phaseCard) return;
+  const a=Math.min(phaseCard.t*3,1)*Math.min((phaseCard.t)*3,1);
+  ctx.globalAlpha=Math.min(phaseCard.t*2,1)*Math.min((1-phaseCard.t)*3,1);
+  ctx.fillStyle='rgba(0,0,0,0.7)';
+  ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.font=`bold 48px "Segoe UI",system-ui,sans-serif`;
+  ctx.fillStyle=phaseCard.color;
+  ctx.fillText(phaseCard.name, W/2, H/2);
+  ctx.font='18px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='rgba(255,255,255,0.6)';
+  ctx.fillText('NEW PHASE', W/2, H/2+36);
+  ctx.globalAlpha=1;
+}
+
+// ── Draw flash overlay ────────────────────────────────────────────────────────
+function drawFlash(){
+  if(flashAlpha<=0) return;
+  ctx.globalAlpha=flashAlpha;
+  ctx.fillStyle=flashColor;
+  ctx.fillRect(0,0,W,H);
+  ctx.globalAlpha=1;
+  flashAlpha=Math.max(0,flashAlpha-0.04);
+}
+
+// ── Draw start screen ─────────────────────────────────────────────────────────
+function drawStart(){
+  drawBackground();
+
+  // Decorative branches
+  ctx.save();
+  ctx.globalAlpha=0.4;
+  const pulse=0.5+0.5*Math.sin(globalTime*2);
+  ctx.strokeStyle=`hsl(185,100%,55%)`;
+  ctx.lineWidth=3;
+  ctx.lineCap='round';
+  // Left branch
+  const lax=W*0.08, lay=H*0.5;
+  const lang=-Math.PI/4+Math.sin(globalTime)*0.3;
+  ctx.beginPath();
+  ctx.moveTo(lax,lay);
+  ctx.lineTo(lax+Math.cos(lang)*H*0.2, lay+Math.sin(lang)*H*0.2);
+  ctx.stroke();
+  // Right branch
+  const rax=W*0.92, ray=H*0.5;
+  const rang=Math.PI+Math.PI/4+Math.sin(globalTime+1)*0.3;
+  ctx.beginPath();
+  ctx.moveTo(rax,ray);
+  ctx.lineTo(rax+Math.cos(rang)*H*0.2, ray+Math.sin(rang)*H*0.2);
+  ctx.stroke();
+  ctx.restore();
+
+  // Title
+  ctx.textAlign='center';
+  ctx.font='bold 48px "Segoe UI",system-ui,sans-serif';
+  const titleGrad=ctx.createLinearGradient(W/2-120,0,W/2+120,0);
+  titleGrad.addColorStop(0,'#00ffcc');
+  titleGrad.addColorStop(0.5,'#88ffff');
+  titleGrad.addColorStop(1,'#cc88ff');
+  ctx.fillStyle=titleGrad;
+  ctx.fillText('CANOPY', W/2, H*0.38);
+  ctx.font='bold 28px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='rgba(180,255,255,0.7)';
+  ctx.fillText('SNAP', W/2, H*0.38+38);
+
+  // Subtitle
+  ctx.font='14px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='rgba(150,255,220,0.6)';
+  ctx.fillText('Bioluminescent free-fall rhythm', W/2, H*0.38+70);
+
+  // Tap prompt
+  const tapAlpha=0.5+0.5*Math.sin(globalTime*3);
+  ctx.globalAlpha=tapAlpha;
+  ctx.font='bold 20px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='#ffffff';
+  ctx.fillText('TAP TO START', W/2, H*0.62);
+  ctx.globalAlpha=1;
+
+  // Best score
+  if(best>0){
+    ctx.font='13px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle='rgba(255,220,100,0.6)';
+    ctx.fillText(`Best: ${best}`, W/2, H*0.62+30);
+  }
+
+  // Challenge hint
+  if(challengeTarget>0){
+    ctx.font='14px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle='rgba(255,220,100,0.8)';
+    ctx.fillText(`Challenge: beat ${challengeTarget}!`, W/2, H*0.62+55);
+  }
+
+  // Controls hint
+  ctx.font='11px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='rgba(150,200,200,0.4)';
+  ctx.fillText('Tap / Space / Enter to snap', W/2, H-20);
+}
+
+// ── Draw game over ────────────────────────────────────────────────────────────
+function drawGameOver(){
+  drawBackground();
+
+  // Subtle branch decorations
+  ctx.save();
+  ctx.globalAlpha=0.15;
+  ctx.strokeStyle='#00ffcc';
+  ctx.lineWidth=2;
+  const lax=W*0.08, lay=H*0.45;
+  ctx.beginPath(); ctx.moveTo(lax,lay); ctx.lineTo(lax+W*0.18,lay-H*0.12); ctx.stroke();
+  const rax=W*0.92, ray=H*0.45;
+  ctx.beginPath(); ctx.moveTo(rax,ray); ctx.lineTo(rax-W*0.18,ray-H*0.12); ctx.stroke();
+  ctx.restore();
+
+  const ph=PHASES[phaseIdx];
+  let y=H*0.14;
+
+  // Phase badge
+  drawRoundRect(W/2-50,y-22,100,30,6,`${ph.color}22`,ph.color);
+  ctx.textAlign='center';
+  ctx.font='bold 14px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle=ph.color;
+  ctx.fillText(ph.name, W/2, y);
+  y+=52;
+
+  // Score count-up
+  const shown=Math.round(displayScore);
+  ctx.font='bold 72px "Segoe UI",system-ui,sans-serif';
+  const scoreGrad=ctx.createLinearGradient(W/2-80,0,W/2+80,0);
+  scoreGrad.addColorStop(0,'#88ffff');
+  scoreGrad.addColorStop(1,'#cc88ff');
+  ctx.fillStyle=scoreGrad;
+  ctx.fillText(shown, W/2, y);
+  y+=16;
+
+  ctx.font='12px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='rgba(180,220,220,0.5)';
+  ctx.fillText('SCORE', W/2, y);
+  y+=30;
+
+  // NEW BEST
+  if(score>=prevBest && prevBest>0 && score>0){
+    const nb_pulse=0.6+0.4*Math.sin(globalTime*6);
+    ctx.font=`bold 18px "Segoe UI",system-ui,sans-serif`;
+    ctx.fillStyle=`rgba(255,200,50,${nb_pulse})`;
+    ctx.fillText('★ NEW BEST! ★', W/2, y);
+    y+=30;
+  } else if(best>0){
+    ctx.font='12px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle='rgba(255,200,100,0.5)';
+    ctx.fillText(`Best: ${best}`, W/2, y);
+    y+=24;
+  }
+
+  // Chain peak
+  ctx.font='13px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='rgba(200,255,200,0.6)';
+  ctx.fillText(`Best chain: ×${bestChain}`, W/2, y);
+  y+=24;
+
+  // Storm milestone
+  if(reachedStorm){
+    drawRoundRect(W/2-80,y-18,160,24,4,'rgba(255,68,68,0.15)','#ff4444');
+    ctx.font='bold 12px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle='#ff8888';
+    ctx.fillText('You reached STORM!', W/2, y);
+    y+=32;
+  }
+
+  // Challenge beaten
+  if(challengeBeaten && challengeTarget>0){
+    ctx.font='bold 14px "Segoe UI",system-ui,sans-serif';
+    ctx.fillStyle='#ffdd00';
+    ctx.fillText('Challenge beaten!', W/2, y);
+    y+=28;
+  }
+
+  // Cracks display
+  ctx.font='20px "Segoe UI",system-ui,sans-serif';
+  for(let i=0;i<3;i++){
+    ctx.fillStyle = i<cracks ? '#ff4444' : 'rgba(255,255,255,0.15)';
+    ctx.fillText('●', W/2-20+i*20, y);
+  }
+  y+=36;
+
+  // RETRY button
+  const btnW=W*0.7, btnH=52;
+  const btnX=W/2-btnW/2;
+  drawRoundRect(btnX,y,btnW,btnH,10,'rgba(0,255,200,0.15)','#00ffcc');
+  ctx.font='bold 20px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='#00ffcc';
+  ctx.fillText('RETRY', W/2, y+33);
+  y+=btnH+14;
+
+  // SHARE button
+  const sW=W*0.5, sH=40;
+  const sX=W/2-sW/2;
+  drawRoundRect(sX,y,sW,sH,8,'rgba(150,100,255,0.12)','rgba(150,100,255,0.5)');
+  ctx.font='14px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle='rgba(180,150,255,0.8)';
+  ctx.fillText('SHARE', W/2, y+26);
+
+  // Store retry/share button coords for click detection
+  window._retryBtn={x:btnX,y:y-btnH-14,w:btnW,h:btnH};
+  window._shareBtn={x:sX,y,w:sW,h:sH};
+}
+
+// ── Override tap for game over buttons ───────────────────────────────────────
+canvas.addEventListener('pointerdown', e=>{
+  if(state!=='gameover') return;
+  const rect=canvas.getBoundingClientRect();
+  const scaleX=W/rect.width, scaleY=H/rect.height;
+  const x=(e.clientX-rect.left)*scaleX;
+  const y=(e.clientY-rect.top)*scaleY;
+  if(window._shareBtn){
+    const s=window._shareBtn;
+    if(x>=s.x&&x<=s.x+s.w&&y>=s.y&&y<=s.y+s.h){
+      const url=location.origin+location.pathname+'?target='+score;
+      if(navigator.share){
+        navigator.share({title:'Canopy Snap',text:`I scored ${score} in Canopy Snap! Can you beat me?`,url});
+      } else {
+        navigator.clipboard?.writeText(url).then(()=>alert('Challenge link copied!'));
+      }
+      return;
+    }
+  }
+  // Retry handled by existing onTap
+});
+
+// ── Main loop ─────────────────────────────────────────────────────────────────
+let lastTime=0;
+function loop(ts){
+  const dt=Math.min((ts-lastTime)/1000,0.05);
+  lastTime=ts;
+  globalTime+=dt;
+
+  // Screen shake offset
+  let sx=0,sy=0;
+  if(shakeAmt>0){
+    sx=(Math.random()-0.5)*shakeAmt*2;
+    sy=(Math.random()-0.5)*shakeAmt*2;
+    shakeAmt=Math.max(0,shakeAmt-0.7);
+  }
+
+  ctx.save();
+  if(sx||sy) ctx.translate(sx,sy);
+
+  if(state==='start'){
+    drawStart();
+  } else if(state==='playing'){
+    if(hitStop>0){ hitStop--; }
+    else {
+      updateDifficulty();
+      updateBranches(dt);
+      updatePod(dt);
+      updateSpeedBurst(dt);
+      updateParticles(dt);
+      if(phaseCard){
+        phaseCard.t-=dt*1.2;
+        if(phaseCard.t<=0) phaseCard=null;
+      }
+    }
+
+    drawBackground();
+    drawBranches();
+    drawPod();
+    drawParticles();
+    drawHUD();
+    drawFlash();
+    if(phaseCard) drawPhaseCard();
+
+  } else if(state==='gameover'){
+    // Count up score
+    if(displayScore<goCountUpTarget){
+      displayScore=Math.min(goCountUpTarget, displayScore + goCountUpTarget/48);
+    }
+    prevBest=best;
+    updateParticles(dt);
+    drawGameOver();
+    drawParticles();
+    drawFlash();
+  }
+
+  ctx.restore();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
